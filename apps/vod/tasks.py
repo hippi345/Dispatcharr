@@ -65,7 +65,7 @@ def _match_existing_vod_row(row, by_tmdb, by_imdb, by_name_year):
         existing = by_tmdb[(str(row.tmdb_id), row.language)]
     elif row.imdb_id and (str(row.imdb_id), row.language) in by_imdb:
         existing = by_imdb[(str(row.imdb_id), row.language)]
-    elif not row.tmdb_id and not row.imdb_id:
+    if existing is None:
         existing = by_name_year.get((row.name, row.year, row.language))
     if existing is not None or not row.language:
         return existing
@@ -77,24 +77,36 @@ def _match_existing_vod_row(row, by_tmdb, by_imdb, by_name_year):
 
 
 def lookup_by_name_year(model, name_year_language_keys):
-    """Return {(name, year, language): row} for rows without TMDB/IMDB IDs.
+    """Return {(name, year, language): row} for catalog rows matching those keys.
 
-    Scoped to the names in this batch instead of scanning the full table.
+    Includes rows that already have TMDB/IMDB ids so provider id churn reconciles
+    to the existing row instead of creating a duplicate. Scoped to the names in
+    this batch instead of scanning the full table.
     """
     if not name_year_language_keys:
         return {}
     wanted = set(name_year_language_keys)
     names = {name for name, _, _ in wanted}
     found = {}
-    for row in model.objects.filter(
-        tmdb_id__isnull=True,
-        imdb_id__isnull=True,
-        name__in=names,
-    ):
+    for row in model.objects.filter(name__in=names):
         key = (row.name, row.year, row.language)
         if key in wanted:
             found[key] = row
     return found
+
+
+def _alias_vod_keys_from_name_year(existing, keys_map):
+    """Point tmdb/imdb batch keys at rows matched by name+year+language."""
+    for vod_key, data in keys_map.items():
+        if vod_key in existing:
+            continue
+        if vod_key[0] not in ('tmdb', 'imdb'):
+            continue
+        props = data['props']
+        ny_key = ('name', props['name'], props.get('year'), props.get('language', ''))
+        matched = existing.get(ny_key)
+        if matched is not None:
+            existing[vod_key] = matched
 
 
 @shared_task
@@ -683,12 +695,16 @@ def process_movie_batch(account, batch, categories, relations, scan_start_time=N
         for movie in Movie.objects.filter(imdb_id__in=imdb_ids):
             existing_movies[('imdb', movie.imdb_id, movie.language)] = movie
 
-    # Query by name+year+language for movies without external IDs
+    # Query by name+year+language for every stream in the batch (reconcile id churn)
     name_year_keys = _name_year_keys_including_untagged(
-        [k[1:] for k in movie_keys if k[0] == 'name']
+        [
+            (data['props']['name'], data['props'].get('year'), data['props'].get('language', ''))
+            for data in movie_keys.values()
+        ]
     )
     for key_tuple, movie in lookup_by_name_year(Movie, name_year_keys).items():
         existing_movies[('name', *key_tuple)] = movie
+    _alias_vod_keys_from_name_year(existing_movies, movie_keys)
 
     # existing_relations was already prefetched above (before movie_keys was
     # built) so per-row identity could pin to it.
@@ -807,7 +823,7 @@ def process_movie_batch(account, batch, categories, relations, scan_start_time=N
                 tmdb_ids = [str(m.tmdb_id) for m in movies_to_create if m.tmdb_id]
                 imdb_ids = [str(m.imdb_id) for m in movies_to_create if m.imdb_id]
                 name_year_keys = _name_year_keys_including_untagged(
-                    [(m.name, m.year, m.language) for m in movies_to_create if not m.tmdb_id and not m.imdb_id]
+                    [(m.name, m.year, m.language) for m in movies_to_create]
                 )
 
                 existing_by_tmdb = {(m.tmdb_id, m.language): m for m in Movie.objects.filter(tmdb_id__in=tmdb_ids)} if tmdb_ids else {}
@@ -1061,12 +1077,16 @@ def process_series_batch(account, batch, categories, relations, scan_start_time=
         for series in Series.objects.filter(imdb_id__in=imdb_ids):
             existing_series[('imdb', series.imdb_id, series.language)] = series
 
-    # Query by name+year+language for series without external IDs
+    # Query by name+year+language for every stream in the batch (reconcile id churn)
     name_year_keys = _name_year_keys_including_untagged(
-        [k[1:] for k in series_keys if k[0] == 'name']
+        [
+            (data['props']['name'], data['props'].get('year'), data['props'].get('language', ''))
+            for data in series_keys.values()
+        ]
     )
     for key_tuple, series in lookup_by_name_year(Series, name_year_keys).items():
         existing_series[('name', *key_tuple)] = series
+    _alias_vod_keys_from_name_year(existing_series, series_keys)
 
     # existing_relations was already prefetched above (before series_keys was
     # built) so per-row identity could pin to it.
@@ -1182,7 +1202,7 @@ def process_series_batch(account, batch, categories, relations, scan_start_time=
                 tmdb_ids = [str(s.tmdb_id) for s in series_to_create if s.tmdb_id]
                 imdb_ids = [str(s.imdb_id) for s in series_to_create if s.imdb_id]
                 name_year_keys = _name_year_keys_including_untagged(
-                    [(s.name, s.year, s.language) for s in series_to_create if not s.tmdb_id and not s.imdb_id]
+                    [(s.name, s.year, s.language) for s in series_to_create]
                 )
 
                 existing_by_tmdb = {(s.tmdb_id, s.language): s for s in Series.objects.filter(tmdb_id__in=tmdb_ids)} if tmdb_ids else {}
